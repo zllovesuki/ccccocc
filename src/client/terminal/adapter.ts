@@ -15,13 +15,17 @@ export interface TerminalAdapterOptions {
   fontFamily?: string;
 }
 
+const ACTIVE_BURST_MS = 250;
+const CURSOR_PULSE_MS = 530;
+const CURSOR_PULSE_BURST_MS = 64;
+
 export class GhosttyTerminalAdapter implements ITerminalAdapter {
   private terminal: Terminal | null = null;
   private fitAddon: FitAddon | null = null;
   private disposables: Array<{ dispose(): void }> = [];
-  private renderFrameId: number | null = null;
-  private pendingFullRender = false;
-  private blinkIntervalId: number | null = null;
+  private originalStartRenderLoop: (() => void) | null = null;
+  private renderPauseTimer: ReturnType<typeof setTimeout> | null = null;
+  private cursorPulseIntervalId: ReturnType<typeof setInterval> | null = null;
 
   constructor(private opts: TerminalAdapterOptions = {}) {}
 
@@ -52,9 +56,10 @@ export class GhosttyTerminalAdapter implements ITerminalAdapter {
     this.fitAddon = new FitAddon();
     this.terminal.loadAddon(this.fitAddon);
     this.terminal.open(container);
-    this.disableContinuousRenderLoop();
-    this.scheduleRender(true);
-    this.startCursorBlinkRendering();
+    const mountedTerminal = this.terminal;
+    this.captureNativeRenderLoop();
+    this.resumeRenderBurst(ACTIVE_BURST_MS);
+    this.syncCursorPulseState();
 
     // ghostty-web's WASM key encoder may not reliably produce control codes
     // for Ctrl+letter combinations, and the contenteditable container can
@@ -88,45 +93,78 @@ export class GhosttyTerminalAdapter implements ITerminalAdapter {
       return false;
     });
 
-    const schedulePointerRender = () => this.scheduleRender();
-    container.addEventListener("mousemove", schedulePointerRender);
-    container.addEventListener("mouseleave", schedulePointerRender);
+    const schedulePointerBurst = () => this.resumeRenderBurst(ACTIVE_BURST_MS);
+    container.addEventListener("mousemove", schedulePointerBurst);
+    container.addEventListener("mouseleave", schedulePointerBurst);
     this.disposables.push({
       dispose: () => {
-        container.removeEventListener("mousemove", schedulePointerRender);
-        container.removeEventListener("mouseleave", schedulePointerRender);
+        container.removeEventListener("mousemove", schedulePointerBurst);
+        container.removeEventListener("mouseleave", schedulePointerBurst);
       },
     });
 
     const scrollDisposable = this.getInternalTerminal()?.onScroll?.(() => {
-      this.scheduleRender();
+      this.resumeRenderBurst(ACTIVE_BURST_MS);
     });
     if (scrollDisposable) this.disposables.push(scrollDisposable);
 
     const selectionDisposable = this.getInternalTerminal()?.onSelectionChange?.(() => {
-      this.scheduleRender();
+      this.resumeRenderBurst(ACTIVE_BURST_MS);
     });
     if (selectionDisposable) this.disposables.push(selectionDisposable);
 
-    const scheduleVisibilityRender = () => this.scheduleRender();
-    document.addEventListener("visibilitychange", scheduleVisibilityRender);
-    container.addEventListener("focusin", scheduleVisibilityRender);
-    container.addEventListener("focusout", scheduleVisibilityRender);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== "visible") {
+        this.stopCursorPulse();
+        this.pauseRenderLoop();
+        return;
+      }
+      this.resumeRenderBurst(ACTIVE_BURST_MS);
+      this.syncCursorPulseState();
+    };
+    const handleFocusIn = () => {
+      this.resumeRenderBurst(ACTIVE_BURST_MS);
+      this.startCursorPulse();
+    };
+    const handleFocusOut = () => {
+      this.resumeRenderBurst(ACTIVE_BURST_MS);
+      this.stopCursorPulse();
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    container.addEventListener("focusin", handleFocusIn);
+    container.addEventListener("focusout", handleFocusOut);
     this.disposables.push({
       dispose: () => {
-        document.removeEventListener("visibilitychange", scheduleVisibilityRender);
-        container.removeEventListener("focusin", scheduleVisibilityRender);
-        container.removeEventListener("focusout", scheduleVisibilityRender);
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+        container.removeEventListener("focusin", handleFocusIn);
+        container.removeEventListener("focusout", handleFocusOut);
       },
     });
 
-    // Delay initial fit until the container has paint dimensions.
-    requestAnimationFrame(() => this.fitAddon?.fit());
+    // Delay initial fit until the container has paint dimensions, then keep
+    // Ghostty's native RAF loop alive long enough to settle glyph metrics.
+    requestAnimationFrame(() => {
+      if (this.terminal !== mountedTerminal) return;
+      this.fitAddon?.fit();
+      this.resumeRenderBurst(ACTIVE_BURST_MS);
+    });
+
+    const fontsReady = getDocumentFontsReady();
+    if (fontsReady) {
+      void fontsReady
+        .then(() => {
+          if (this.terminal !== mountedTerminal) return;
+          this.fit();
+        })
+        .catch(() => {
+          // Best-effort only. If font loading fails, fall back to the current size.
+        });
+    }
   }
 
   write(data: string | Uint8Array): void {
     this.terminal?.write(data);
-    this.scheduleRender();
+    this.resumeRenderBurst(ACTIVE_BURST_MS);
   }
 
   onInput(callback: (data: string) => void): void {
@@ -141,6 +179,7 @@ export class GhosttyTerminalAdapter implements ITerminalAdapter {
 
   fit(): void {
     this.fitAddon?.fit();
+    this.resumeRenderBurst(ACTIVE_BURST_MS);
   }
 
   async prepareForAttach(): Promise<{ cols: number; rows: number }> {
@@ -162,26 +201,22 @@ export class GhosttyTerminalAdapter implements ITerminalAdapter {
 
   reset(): void {
     this.terminal?.reset();
-    this.scheduleRender(true);
+    this.resumeRenderBurst(ACTIVE_BURST_MS);
   }
 
   focus(): void {
     this.terminal?.focus();
+    this.resumeRenderBurst(ACTIVE_BURST_MS);
+    this.startCursorPulse();
   }
 
   dispose(): void {
     for (const d of this.disposables) d.dispose();
     this.disposables = [];
-    if (this.renderFrameId !== null) {
-      cancelAnimationFrame(this.renderFrameId);
-      this.renderFrameId = null;
-    }
-    if (this.blinkIntervalId !== null) {
-      clearInterval(this.blinkIntervalId);
-      this.blinkIntervalId = null;
-    }
-    this.pendingFullRender = false;
+    this.stopCursorPulse();
+    this.pauseRenderLoop();
     this.fitAddon = null;
+    this.originalStartRenderLoop = null;
     this.terminal?.dispose();
     this.terminal = null;
   }
@@ -190,35 +225,86 @@ export class GhosttyTerminalAdapter implements ITerminalAdapter {
     return this.terminal as GhosttyTerminalInternal | null;
   }
 
-  private disableContinuousRenderLoop(): void {
+  private captureNativeRenderLoop(): void {
     const terminal = this.getInternalTerminal();
     if (!terminal) return;
 
-    if (typeof terminal.animationFrameId === "number") {
-      cancelAnimationFrame(terminal.animationFrameId);
-      terminal.animationFrameId = undefined;
-    }
-
-    terminal.startRenderLoop = () => {
-      // Disabled intentionally. This adapter drives rendering on demand to
-      // avoid an otherwise perpetual animation frame loop while idle.
-    };
+    this.originalStartRenderLoop = terminal.startRenderLoop?.bind(this.terminal) ?? null;
   }
 
-  private startCursorBlinkRendering(): void {
-    if (!this.opts.cursorBlink || this.blinkIntervalId !== null) {
+  private resumeRenderBurst(durationMs: number): void {
+    if (document.visibilityState !== "visible") {
       return;
     }
 
-    this.blinkIntervalId = window.setInterval(() => {
-      if (!this.shouldRenderCursorBlink()) {
-        return;
-      }
-      this.scheduleRender();
-    }, 530);
+    const terminal = this.getInternalTerminal();
+    if (!terminal || !this.originalStartRenderLoop) {
+      return;
+    }
+
+    if (typeof terminal.animationFrameId !== "number") {
+      this.originalStartRenderLoop();
+    }
+
+    this.scheduleRenderPause(durationMs);
   }
 
-  private shouldRenderCursorBlink(): boolean {
+  private scheduleRenderPause(durationMs: number): void {
+    if (this.renderPauseTimer !== null) {
+      clearTimeout(this.renderPauseTimer);
+    }
+
+    this.renderPauseTimer = setTimeout(() => {
+      this.renderPauseTimer = null;
+      this.pauseRenderLoop();
+    }, durationMs);
+  }
+
+  private pauseRenderLoop(): void {
+    if (this.renderPauseTimer !== null) {
+      clearTimeout(this.renderPauseTimer);
+      this.renderPauseTimer = null;
+    }
+
+    const terminal = this.getInternalTerminal();
+    if (typeof terminal?.animationFrameId === "number") {
+      cancelAnimationFrame(terminal.animationFrameId);
+      terminal.animationFrameId = undefined;
+    }
+  }
+
+  private syncCursorPulseState(): void {
+    if (this.shouldPulseCursor()) {
+      this.startCursorPulse();
+      return;
+    }
+    this.stopCursorPulse();
+  }
+
+  private startCursorPulse(): void {
+    if (!this.opts.cursorBlink || this.cursorPulseIntervalId !== null) {
+      return;
+    }
+
+    this.cursorPulseIntervalId = window.setInterval(() => {
+      if (!this.shouldPulseCursor()) {
+        this.stopCursorPulse();
+        return;
+      }
+      this.resumeRenderBurst(CURSOR_PULSE_BURST_MS);
+    }, CURSOR_PULSE_MS);
+  }
+
+  private stopCursorPulse(): void {
+    if (this.cursorPulseIntervalId === null) {
+      return;
+    }
+
+    clearInterval(this.cursorPulseIntervalId);
+    this.cursorPulseIntervalId = null;
+  }
+
+  private shouldPulseCursor(): boolean {
     if (document.visibilityState !== "visible") {
       return false;
     }
@@ -228,76 +314,21 @@ export class GhosttyTerminalAdapter implements ITerminalAdapter {
     if (!element) {
       return false;
     }
-
     const activeElement = document.activeElement;
     return !!activeElement && (activeElement === element || element.contains(activeElement));
   }
-
-  private scheduleRender(forceAll = false): void {
-    this.pendingFullRender = this.pendingFullRender || forceAll;
-
-    if (this.renderFrameId !== null) {
-      return;
-    }
-
-    this.renderFrameId = requestAnimationFrame(() => {
-      this.renderFrameId = null;
-      const shouldForceAll = this.pendingFullRender;
-      this.pendingFullRender = false;
-      this.render(shouldForceAll);
-    });
-  }
-
-  private render(forceAll = false): void {
-    const terminal = this.getInternalTerminal();
-    if (!terminal?.renderer || !terminal.wasmTerm) {
-      return;
-    }
-
-    terminal.renderer.render(terminal.wasmTerm, forceAll, terminal.viewportY, terminal, terminal.scrollbarOpacity);
-
-    const cursor = terminal.wasmTerm.getCursor?.();
-    if (cursor && cursor.y !== terminal.lastCursorY) {
-      terminal.lastCursorY = cursor.y;
-      terminal.cursorMoveEmitter?.fire();
-    }
-  }
-}
-
-interface GhosttyRenderEmitter {
-  fire(): void;
 }
 
 interface GhosttyRenderDisposable {
   dispose(): void;
 }
 
-interface GhosttyRenderer {
-  render(
-    buffer: unknown,
-    forceAll?: boolean,
-    viewportY?: number,
-    scrollbackProvider?: unknown,
-    scrollbarOpacity?: number,
-  ): void;
-}
-
-interface GhosttyWasmTerminal {
-  getCursor?(): { y: number };
-}
-
 interface GhosttyTerminalInternal {
   animationFrameId?: number;
-  cursorMoveEmitter?: GhosttyRenderEmitter;
   element?: HTMLElement;
-  lastCursorY: number;
   onScroll?: (listener: () => void) => GhosttyRenderDisposable;
   onSelectionChange?: (listener: () => void) => GhosttyRenderDisposable;
-  renderer?: GhosttyRenderer;
-  scrollbarOpacity: number;
   startRenderLoop?: () => void;
-  viewportY: number;
-  wasmTerm?: GhosttyWasmTerminal;
 }
 
 function nextAnimationFrame(): Promise<void> {
@@ -311,12 +342,7 @@ function nextAnimationFrame(): Promise<void> {
 }
 
 async function waitForFontsReady(timeoutMs = 250): Promise<void> {
-  const fonts = (
-    document as Document & {
-      fonts?: { ready?: Promise<unknown> };
-    }
-  ).fonts;
-  const ready = fonts?.ready;
+  const ready = getDocumentFontsReady();
   if (!ready) return;
 
   try {
@@ -324,4 +350,13 @@ async function waitForFontsReady(timeoutMs = 250): Promise<void> {
   } catch {
     // Best-effort only. If font loading fails, fall back to the current size.
   }
+}
+
+function getDocumentFontsReady(): Promise<unknown> | undefined {
+  const fonts = (
+    document as Document & {
+      fonts?: { ready?: Promise<unknown> };
+    }
+  ).fonts;
+  return fonts?.ready;
 }

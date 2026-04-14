@@ -1,8 +1,13 @@
 // @vitest-environment jsdom
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const ACTIVE_BURST_MS = 250;
+const CURSOR_PULSE_MS = 530;
 
 const mocks = vi.hoisted(() => {
+  const createDisposable = () => ({ dispose: vi.fn() });
+
   const state: {
     lastTerminal: MockTerminal | null;
     lastFitAddon: MockFitAddon | null;
@@ -14,17 +19,41 @@ const mocks = vi.hoisted(() => {
   class MockTerminal {
     cols = 80;
     rows = 24;
+    animationFrameId: number | undefined;
+    element: HTMLElement | undefined;
     customKeyHandler: ((event: KeyboardEvent) => boolean) | null = null;
+    scrollListener: (() => void) | null = null;
+    selectionListener: (() => void) | null = null;
+    renderer = { render: vi.fn() };
     hasSelection = vi.fn(() => false);
     input = vi.fn();
     loadAddon = vi.fn();
-    open = vi.fn();
     write = vi.fn();
     onData = vi.fn();
     onResize = vi.fn();
     reset = vi.fn();
-    focus = vi.fn();
     dispose = vi.fn();
+    onScroll = vi.fn((listener: () => void) => {
+      this.scrollListener = listener;
+      return createDisposable();
+    });
+    onSelectionChange = vi.fn((listener: () => void) => {
+      this.selectionListener = listener;
+      return createDisposable();
+    });
+    startRenderLoop = vi.fn(() => {
+      if (typeof this.animationFrameId === "number") return;
+      this.animationFrameId = requestAnimationFrame(() => {
+        this.animationFrameId = undefined;
+      });
+    });
+    open = vi.fn((container: HTMLElement) => {
+      this.element = container;
+      this.startRenderLoop();
+    });
+    focus = vi.fn(() => {
+      this.element?.focus();
+    });
 
     constructor(_options: unknown) {
       state.lastTerminal = this;
@@ -55,19 +84,44 @@ import { GhosttyTerminalAdapter } from "../src/client/terminal/adapter";
 
 describe("GhosttyTerminalAdapter", () => {
   beforeEach(() => {
+    vi.useFakeTimers();
+    document.body.innerHTML = "";
     mocks.state.lastTerminal = null;
     mocks.state.lastFitAddon = null;
     vi.clearAllMocks();
+    setVisibilityState("visible");
+    Object.defineProperty(document, "fonts", {
+      configurable: true,
+      value: undefined,
+    });
+    let nextRafId = 0;
+    const rafTimers = new Map<number, ReturnType<typeof setTimeout>>();
     vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
-      cb(0);
-      return 1;
+      const rafId = ++nextRafId;
+      const timer = window.setTimeout(() => {
+        rafTimers.delete(rafId);
+        cb(performance.now());
+      }, 16);
+      rafTimers.set(rafId, timer);
+      return rafId;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+      const timer = rafTimers.get(id);
+      if (timer) {
+        clearTimeout(timer);
+        rafTimers.delete(id);
+      }
     });
   });
 
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    setVisibilityState("visible");
+  });
+
   it("maps Ctrl+C to ETX input", () => {
-    const adapter = new GhosttyTerminalAdapter();
-    const container = document.createElement("div");
-    adapter.mount(container);
+    const { adapter } = mountAdapter();
 
     expect(mocks.state.lastTerminal).not.toBeNull();
     const handled = mocks.state.lastTerminal!.customKeyHandler!(
@@ -79,12 +133,11 @@ describe("GhosttyTerminalAdapter", () => {
 
     expect(handled).toBe(true);
     expect(mocks.state.lastTerminal!.input).toHaveBeenCalledWith("\x03", true);
+    adapter.dispose();
   });
 
   it("lets Ctrl+V pass through unchanged", () => {
-    const adapter = new GhosttyTerminalAdapter();
-    const container = document.createElement("div");
-    adapter.mount(container);
+    const { adapter } = mountAdapter();
 
     expect(mocks.state.lastTerminal).not.toBeNull();
     const handled = mocks.state.lastTerminal!.customKeyHandler!(
@@ -96,12 +149,11 @@ describe("GhosttyTerminalAdapter", () => {
 
     expect(handled).toBe(false);
     expect(mocks.state.lastTerminal!.input).not.toHaveBeenCalled();
+    adapter.dispose();
   });
 
   it("does not synthesize Ctrl+C when terminal text is selected", () => {
-    const adapter = new GhosttyTerminalAdapter();
-    const container = document.createElement("div");
-    adapter.mount(container);
+    const { adapter } = mountAdapter();
 
     expect(mocks.state.lastTerminal).not.toBeNull();
     mocks.state.lastTerminal!.hasSelection.mockReturnValue(true);
@@ -114,16 +166,104 @@ describe("GhosttyTerminalAdapter", () => {
 
     expect(handled).toBe(false);
     expect(mocks.state.lastTerminal!.input).not.toHaveBeenCalled();
+    adapter.dispose();
+  });
+
+  it("resumes the native render loop on output without directly painting the renderer", () => {
+    const { adapter, terminal } = mountAdapter();
+
+    vi.advanceTimersByTime(ACTIVE_BURST_MS);
+    terminal.startRenderLoop.mockClear();
+    terminal.renderer.render.mockClear();
+
+    adapter.write("hello");
+
+    expect(terminal.write).toHaveBeenCalledWith("hello");
+    expect(terminal.startRenderLoop).toHaveBeenCalledTimes(1);
+    expect(terminal.renderer.render).not.toHaveBeenCalled();
+
+    adapter.dispose();
+  });
+
+  it("pauses immediately when the document becomes hidden", () => {
+    const { adapter, terminal } = mountAdapter();
+
+    expect(terminal.animationFrameId).toBeDefined();
+
+    setVisibilityState("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+
+    expect(terminal.animationFrameId).toBeUndefined();
+
+    adapter.dispose();
+  });
+
+  it("starts the cursor pulse timer on focus", () => {
+    const { adapter, container } = mountAdapter();
+
+    vi.advanceTimersByTime(ACTIVE_BURST_MS);
+    const timerCountBeforeFocus = vi.getTimerCount();
+
+    adapter.focus();
+    setActiveElement(container);
+    container.dispatchEvent(new Event("focusin", { bubbles: true }));
+    expect(vi.getTimerCount()).toBeGreaterThan(timerCountBeforeFocus);
+
+    adapter.dispose();
+  });
+
+  it("stops cursor pulses after focus leaves the terminal", () => {
+    const { adapter, container, terminal } = mountAdapter();
+
+    adapter.focus();
+    setActiveElement(container);
+    container.dispatchEvent(new Event("focusin", { bubbles: true }));
+    vi.advanceTimersByTime(ACTIVE_BURST_MS);
+    terminal.startRenderLoop.mockClear();
+
+    setActiveElement(document.body);
+    container.dispatchEvent(new Event("focusout", { bubbles: true }));
+    terminal.startRenderLoop.mockClear();
+
+    vi.advanceTimersByTime(CURSOR_PULSE_MS);
+
+    expect(terminal.startRenderLoop).not.toHaveBeenCalled();
+
+    adapter.dispose();
+  });
+
+  it("refits once fonts finish loading after mount", async () => {
+    let resolveFonts!: () => void;
+    Object.defineProperty(document, "fonts", {
+      configurable: true,
+      value: {
+        ready: new Promise<void>((resolve) => {
+          resolveFonts = resolve;
+        }),
+      },
+    });
+
+    const { adapter } = mountAdapter();
+    expect(mocks.state.lastFitAddon).not.toBeNull();
+
+    vi.advanceTimersByTime(16);
+    vi.clearAllMocks();
+
+    resolveFonts();
+    await Promise.resolve();
+
+    expect(mocks.state.lastFitAddon!.fit).toHaveBeenCalledTimes(1);
+
+    adapter.dispose();
   });
 
   it("prepares initial dimensions before attach", async () => {
-    const adapter = new GhosttyTerminalAdapter();
-    const container = document.createElement("div");
-    adapter.mount(container);
+    const { adapter } = mountAdapter();
 
     expect(mocks.state.lastTerminal).not.toBeNull();
     expect(mocks.state.lastFitAddon).not.toBeNull();
 
+    vi.advanceTimersByTime(16);
     vi.clearAllMocks();
     Object.defineProperty(document, "fonts", {
       configurable: true,
@@ -135,9 +275,58 @@ describe("GhosttyTerminalAdapter", () => {
       mocks.state.lastTerminal!.rows = 38;
     });
 
-    const result = await adapter.prepareForAttach();
+    const resultPromise = adapter.prepareForAttach();
+    await vi.advanceTimersByTimeAsync(32);
+
+    const result = await resultPromise;
 
     expect(mocks.state.lastFitAddon!.fit).toHaveBeenCalledTimes(3);
     expect(result).toEqual({ cols: 132, rows: 38 });
+
+    adapter.dispose();
+  });
+
+  it("cancels the native loop and timers on dispose", () => {
+    const { adapter, terminal } = mountAdapter();
+    const cancelSpy = vi.spyOn(globalThis, "cancelAnimationFrame");
+
+    setActiveElement(terminal.element ?? document.body);
+    terminal.element?.dispatchEvent(new Event("focusin", { bubbles: true }));
+
+    adapter.dispose();
+    vi.advanceTimersByTime(CURSOR_PULSE_MS + ACTIVE_BURST_MS);
+
+    expect(cancelSpy).toHaveBeenCalled();
+    expect(terminal.dispose).toHaveBeenCalledTimes(1);
+    expect(terminal.startRenderLoop).toHaveBeenCalledTimes(1);
   });
 });
+
+function mountAdapter() {
+  const adapter = new GhosttyTerminalAdapter();
+  const container = document.createElement("div");
+  container.tabIndex = 0;
+  document.body.appendChild(container);
+  adapter.mount(container);
+
+  const terminal = mocks.state.lastTerminal;
+  if (!terminal) {
+    throw new Error("Mock terminal was not created");
+  }
+
+  return { adapter, container, terminal };
+}
+
+function setActiveElement(element: Element | null): void {
+  Object.defineProperty(document, "activeElement", {
+    configurable: true,
+    value: element,
+  });
+}
+
+function setVisibilityState(value: DocumentVisibilityState): void {
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value,
+  });
+}

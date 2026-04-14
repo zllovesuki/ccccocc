@@ -14,6 +14,8 @@ setopt HIST_REDUCE_BLANKS
 setopt INTERACTIVE_COMMENTS
 setopt PROMPT_SUBST
 setopt SHARE_HISTORY
+# Avoid zsh's partial-line prompt marker (`#` for root) in the web terminal.
+unsetopt PROMPT_SP
 
 HISTFILE=~/.zsh_history
 HISTSIZE=10000
