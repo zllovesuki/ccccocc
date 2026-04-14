@@ -69,8 +69,10 @@
 
 - Product overview and setup: `README.md`
 - Product and architecture intent: `docs/SPEC.md`
-- App shell and workspace UI: `src/client/App.tsx`, `src/client/components/TerminalWorkspace.tsx`, `src/client/components/TabStrip.tsx`, `src/client/components/SessionControls.tsx`
-- Terminal integration: `src/client/terminal/adapter.ts`, `src/client/terminal/socket.ts`, `src/client/terminal/useSharedSessionDetection.ts`
+- App shell and workspace UI: `src/client/app.tsx`, `src/client/components/terminal-workspace.tsx`, `src/client/components/tab-strip.tsx`, `src/client/components/session-controls.tsx`
+- Terminal integration: `src/client/terminal/adapter.ts`, `src/client/terminal/socket.ts`, `src/client/terminal/use-shared-session-detection.ts`
+- Global styles and theme: `src/client/styles/app.css`
+- UI primitives: `src/client/components/ui/`
 - Tab and session persistence: `src/client/workspace/store.ts`, `src/client/workspace/types.ts`
 - Worker routes and lifecycle APIs: `src/worker/index.ts`
 - Auth and sandbox ownership: `src/worker/auth.ts`

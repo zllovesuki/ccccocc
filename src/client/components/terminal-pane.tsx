@@ -150,6 +150,10 @@ export function TerminalPane({ workspace, sessionId, onStateChange }: TerminalPa
   }, [workspace, sessionId]);
 
   return (
-    <div ref={containerRef} className="terminal-pane" style={{ width: "100%", height: "100%", overflow: "hidden" }} />
+    <div
+      ref={containerRef}
+      className="terminal-pane bg-canvas overflow-hidden"
+      style={{ width: "100%", height: "100%" }}
+    />
   );
 }

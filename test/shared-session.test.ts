@@ -90,7 +90,7 @@ vi.mock("react", () => ({
 // Import after mocks
 // ---------------------------------------------------------------------------
 
-import { useSharedSessionDetection } from "../src/client/terminal/useSharedSessionDetection";
+import { useSharedSessionDetection } from "../src/client/terminal/use-shared-session-detection";
 
 // ---------------------------------------------------------------------------
 // Setup

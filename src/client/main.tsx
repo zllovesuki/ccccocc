@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import { createRoot } from "react-dom/client";
-import { App } from "./App";
-import "./App.css";
+import { App } from "./app";
+import "./styles/app.css";
 
 // ghostty-web requires WASM initialisation before any Terminal is created.
 // Instead of blocking the React tree on init(), we render immediately and
@@ -23,10 +23,12 @@ function Root() {
 
   if (wasmError) {
     return (
-      <div className="app">
-        <div className="bootstrap-screen">
-          <div className="bootstrap-content">
-            <div className="bootstrap-error">Failed to initialize terminal: {wasmError}</div>
+      <div className="flex flex-col h-full">
+        <div className="flex items-center justify-center w-full h-full bg-canvas">
+          <div className="flex flex-col items-center gap-4">
+            <div className="text-red-400 text-sm text-center max-w-[400px] leading-relaxed">
+              Failed to initialize terminal: {wasmError}
+            </div>
           </div>
         </div>
       </div>
@@ -35,11 +37,11 @@ function Root() {
 
   if (!wasmReady) {
     return (
-      <div className="app">
-        <div className="bootstrap-screen">
-          <div className="bootstrap-content">
-            <div className="bootstrap-spinner" />
-            <div className="bootstrap-message">Initializing terminal&hellip;</div>
+      <div className="flex flex-col h-full">
+        <div className="flex items-center justify-center w-full h-full bg-canvas" role="status" aria-live="polite">
+          <div className="flex flex-col items-center gap-4">
+            <div className="size-8 rounded-full border-3 border-zinc-700 border-t-zinc-100 animate-spinner" />
+            <div className="text-zinc-100 text-sm">Initializing terminal&hellip;</div>
           </div>
         </div>
       </div>

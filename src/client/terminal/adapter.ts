@@ -39,13 +39,13 @@ export class GhosttyTerminalAdapter implements ITerminalAdapter {
     this.terminal = new Terminal({
       cursorBlink: this.opts.cursorBlink ?? true,
       fontSize: this.opts.fontSize ?? 14,
-      fontFamily: this.opts.fontFamily ?? "Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace",
+      fontFamily: this.opts.fontFamily ?? '"JetBrains Mono", "SF Mono", "Fira Code", monospace',
       scrollback: 10_000,
       theme: {
-        background: "#1a1a2e",
-        foreground: "#e0e0e0",
-        cursor: "#e0e0e0",
-        selectionBackground: "#0f346080",
+        background: "#221f21",
+        foreground: "#f5f4f4",
+        cursor: "#f5f4f4",
+        selectionBackground: "rgba(201, 111, 122, 0.25)",
       },
     });
 

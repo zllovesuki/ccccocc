@@ -16,9 +16,12 @@
   },
   "dependencies": {
     "@cloudflare/sandbox": "^0.8.9",
+    "@tailwindcss/vite": "^4.2.2",
     "ghostty-web": "^0.4.0",
+    "lucide-react": "^1.8.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
+    "tailwindcss": "^4.2.2",
     "zustand": "^5.0.12"
   },
   "devDependencies": {
