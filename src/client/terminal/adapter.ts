@@ -18,6 +18,10 @@ export interface TerminalAdapterOptions {
 const ACTIVE_BURST_MS = 250;
 const CURSOR_PULSE_MS = 530;
 const CURSOR_PULSE_BURST_MS = 64;
+const DEFAULT_FONT_SIZE = 14;
+const DEFAULT_FONT_FAMILY = '"JetBrains Mono", "SF Mono", "Fira Code", monospace';
+const TERMINAL_HEIGHT_PADDING_PX = 2;
+const TERMINAL_BASELINE_PADDING_PX = 1;
 
 export class GhosttyTerminalAdapter implements ITerminalAdapter {
   private terminal: Terminal | null = null;
@@ -42,8 +46,8 @@ export class GhosttyTerminalAdapter implements ITerminalAdapter {
 
     this.terminal = new Terminal({
       cursorBlink: this.opts.cursorBlink ?? true,
-      fontSize: this.opts.fontSize ?? 14,
-      fontFamily: this.opts.fontFamily ?? '"JetBrains Mono", "SF Mono", "Fira Code", monospace',
+      fontSize: this.opts.fontSize ?? DEFAULT_FONT_SIZE,
+      fontFamily: this.opts.fontFamily ?? DEFAULT_FONT_FAMILY,
       scrollback: 10_000,
       theme: {
         background: "#221f21",
@@ -56,6 +60,7 @@ export class GhosttyTerminalAdapter implements ITerminalAdapter {
     this.fitAddon = new FitAddon();
     this.terminal.loadAddon(this.fitAddon);
     this.terminal.open(container);
+    this.stabilizeRendererMetrics();
     const mountedTerminal = this.terminal;
     this.captureNativeRenderLoop();
     this.resumeRenderBurst(ACTIVE_BURST_MS);
@@ -154,6 +159,7 @@ export class GhosttyTerminalAdapter implements ITerminalAdapter {
       void fontsReady
         .then(() => {
           if (this.terminal !== mountedTerminal) return;
+          this.stabilizeRendererMetrics();
           this.fit();
         })
         .catch(() => {
@@ -178,6 +184,7 @@ export class GhosttyTerminalAdapter implements ITerminalAdapter {
   }
 
   fit(): void {
+    this.stabilizeRendererMetrics();
     this.fitAddon?.fit();
     this.resumeRenderBurst(ACTIVE_BURST_MS);
   }
@@ -317,6 +324,33 @@ export class GhosttyTerminalAdapter implements ITerminalAdapter {
     const activeElement = document.activeElement;
     return !!activeElement && (activeElement === element || element.contains(activeElement));
   }
+
+  private stabilizeRendererMetrics(): void {
+    const terminal = this.getInternalTerminal();
+    const renderer = terminal?.renderer;
+    if (!terminal || !renderer?.remeasureFont) {
+      return;
+    }
+
+    const fontSize = terminal.options?.fontSize ?? this.opts.fontSize ?? DEFAULT_FONT_SIZE;
+    const fontFamily = terminal.options?.fontFamily ?? this.opts.fontFamily ?? DEFAULT_FONT_FAMILY;
+    const measureFont = createTerminalMeasureFont(fontSize, fontFamily);
+    if (!measureFont) {
+      return;
+    }
+
+    renderer.measureFont = measureFont;
+    renderer.remeasureFont();
+
+    const cols = terminal.cols ?? this.cols;
+    const rows = terminal.rows ?? this.rows;
+    if (renderer.resize && cols > 0 && rows > 0) {
+      renderer.resize(cols, rows);
+    }
+    if (renderer.render && terminal.wasmTerm) {
+      renderer.render(terminal.wasmTerm, true, terminal.viewportY ?? 0, terminal);
+    }
+  }
 }
 
 interface GhosttyRenderDisposable {
@@ -325,10 +359,39 @@ interface GhosttyRenderDisposable {
 
 interface GhosttyTerminalInternal {
   animationFrameId?: number;
+  canvas?: HTMLCanvasElement;
+  cols?: number;
   element?: HTMLElement;
   onScroll?: (listener: () => void) => GhosttyRenderDisposable;
   onSelectionChange?: (listener: () => void) => GhosttyRenderDisposable;
+  options?: {
+    fontFamily?: string;
+    fontSize?: number;
+  };
+  renderer?: GhosttyCanvasRendererInternal;
+  rows?: number;
   startRenderLoop?: () => void;
+  viewportY?: number;
+  wasmTerm?: unknown;
+}
+
+interface GhosttyCanvasRendererInternal {
+  measureFont?: () => GhosttyFontMetrics;
+  remeasureFont?: () => void;
+  render?: (
+    buffer: unknown,
+    forceAll?: boolean,
+    viewportY?: number,
+    scrollbackProvider?: unknown,
+    scrollbarOpacity?: number,
+  ) => void;
+  resize?: (cols: number, rows: number) => void;
+}
+
+interface GhosttyFontMetrics {
+  baseline: number;
+  height: number;
+  width: number;
 }
 
 function nextAnimationFrame(): Promise<void> {
@@ -359,4 +422,60 @@ function getDocumentFontsReady(): Promise<unknown> | undefined {
     }
   ).fonts;
   return fonts?.ready;
+}
+
+function createTerminalMeasureFont(fontSize: number, fontFamily: string): (() => GhosttyFontMetrics) | undefined {
+  const metrics = measureTerminalFont(fontSize, fontFamily);
+  if (!metrics) {
+    return undefined;
+  }
+
+  return () => measureTerminalFont(fontSize, fontFamily) ?? metrics;
+}
+
+function measureTerminalFont(fontSize: number, fontFamily: string): GhosttyFontMetrics | undefined {
+  const context = document.createElement("canvas").getContext("2d");
+  if (!context) {
+    return undefined;
+  }
+
+  context.font = `${fontSize}px ${fontFamily}`;
+
+  // Use a descender in the sample so both Chromium and Firefox include enough
+  // vertical ink when deriving terminal cell height from text bounds.
+  const sampleMetrics = context.measureText("Mg");
+  const widthMetrics = context.measureText("M");
+  const ascent =
+    getTextMetric(sampleMetrics, "actualBoundingBoxAscent") ??
+    getTextMetric(sampleMetrics, "fontBoundingBoxAscent") ??
+    getTextMetric(sampleMetrics, "emHeightAscent") ??
+    fontSize * 0.8;
+  const descent =
+    getTextMetric(sampleMetrics, "actualBoundingBoxDescent") ??
+    getTextMetric(sampleMetrics, "fontBoundingBoxDescent") ??
+    getTextMetric(sampleMetrics, "emHeightDescent") ??
+    fontSize * 0.2;
+
+  return {
+    width: Math.max(1, Math.ceil(widthMetrics.width)),
+    height: Math.max(1, Math.ceil(ascent + descent) + TERMINAL_HEIGHT_PADDING_PX),
+    baseline: Math.max(1, Math.ceil(ascent) + TERMINAL_BASELINE_PADDING_PX),
+  };
+}
+
+function getTextMetric(
+  metrics: TextMetrics,
+  key:
+    | "actualBoundingBoxAscent"
+    | "actualBoundingBoxDescent"
+    | "emHeightAscent"
+    | "emHeightDescent"
+    | "fontBoundingBoxAscent"
+    | "fontBoundingBoxDescent",
+): number | undefined {
+  const value = metrics[key];
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return undefined;
+  }
+  return value;
 }

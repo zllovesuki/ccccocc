@@ -21,10 +21,16 @@ const mocks = vi.hoisted(() => {
     rows = 24;
     animationFrameId: number | undefined;
     element: HTMLElement | undefined;
+    options: { fontFamily: string; fontSize: number };
     customKeyHandler: ((event: KeyboardEvent) => boolean) | null = null;
     scrollListener: (() => void) | null = null;
     selectionListener: (() => void) | null = null;
-    renderer = { render: vi.fn() };
+    renderer = {
+      getMetrics: vi.fn(() => ({ width: 8, height: 16, baseline: 12 })),
+      remeasureFont: vi.fn(),
+      render: vi.fn(),
+      resize: vi.fn(),
+    };
     hasSelection = vi.fn(() => false);
     input = vi.fn();
     loadAddon = vi.fn();
@@ -33,6 +39,8 @@ const mocks = vi.hoisted(() => {
     onResize = vi.fn();
     reset = vi.fn();
     dispose = vi.fn();
+    viewportY = 0;
+    wasmTerm = { id: "mock-wasm" };
     onScroll = vi.fn((listener: () => void) => {
       this.scrollListener = listener;
       return createDisposable();
@@ -55,7 +63,11 @@ const mocks = vi.hoisted(() => {
       this.element?.focus();
     });
 
-    constructor(_options: unknown) {
+    constructor(options: { fontFamily?: string; fontSize?: number } = {}) {
+      this.options = {
+        fontFamily: options.fontFamily ?? '"JetBrains Mono", "SF Mono", "Fira Code", monospace',
+        fontSize: options.fontSize ?? 14,
+      };
       state.lastTerminal = this;
     }
 
@@ -255,6 +267,89 @@ describe("GhosttyTerminalAdapter", () => {
     expect(mocks.state.lastFitAddon!.fit).toHaveBeenCalledTimes(1);
 
     adapter.dispose();
+  });
+
+  it("prefers actual glyph bounds when normalizing renderer font metrics", () => {
+    const originalGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => ({
+      font: "",
+      measureText: vi.fn((text: string) => {
+        if (text === "M") {
+          return { width: 8.2 };
+        }
+        return {
+          actualBoundingBoxAscent: 10.4,
+          actualBoundingBoxDescent: 2.7,
+          emHeightAscent: 11.2,
+          emHeightDescent: 3.1,
+          fontBoundingBoxAscent: 12.1,
+          fontBoundingBoxDescent: 3.4,
+          width: 16.4,
+        };
+      }),
+    })) as typeof HTMLCanvasElement.prototype.getContext;
+
+    try {
+      const { adapter, terminal } = mountAdapter();
+      const measureFont = terminal.renderer.measureFont as () => {
+        baseline: number;
+        height: number;
+        width: number;
+      };
+
+      expect(terminal.renderer.remeasureFont).toHaveBeenCalledTimes(1);
+      expect(terminal.renderer.resize).toHaveBeenCalledWith(80, 24);
+      expect(terminal.renderer.render).toHaveBeenCalledWith(terminal.wasmTerm, true, 0, terminal);
+      expect(measureFont()).toEqual({
+        width: 9,
+        height: 16,
+        baseline: 12,
+      });
+
+      adapter.dispose();
+    } finally {
+      HTMLCanvasElement.prototype.getContext = originalGetContext;
+    }
+  });
+
+  it("falls back to font bounding boxes when glyph bounds are unavailable", () => {
+    const originalGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => ({
+      font: "",
+      measureText: vi.fn((text: string) => {
+        if (text === "M") {
+          return { width: 8.2 };
+        }
+        return {
+          actualBoundingBoxAscent: 0,
+          actualBoundingBoxDescent: 0,
+          emHeightAscent: 11.2,
+          emHeightDescent: 3.1,
+          fontBoundingBoxAscent: 12.1,
+          fontBoundingBoxDescent: 3.4,
+          width: 16.4,
+        };
+      }),
+    })) as typeof HTMLCanvasElement.prototype.getContext;
+
+    try {
+      const { adapter, terminal } = mountAdapter();
+      const measureFont = terminal.renderer.measureFont as () => {
+        baseline: number;
+        height: number;
+        width: number;
+      };
+
+      expect(measureFont()).toEqual({
+        width: 9,
+        height: 18,
+        baseline: 14,
+      });
+
+      adapter.dispose();
+    } finally {
+      HTMLCanvasElement.prototype.getContext = originalGetContext;
+    }
   });
 
   it("prepares initial dimensions before attach", async () => {
