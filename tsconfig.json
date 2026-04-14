@@ -11,8 +11,7 @@
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
-    "noEmit": true,
-    "paths": { "@/*": ["src/*"] }
+    "noEmit": true
   },
   "include": ["src/client", "src/shared"],
   "exclude": ["node_modules", "dist"]
