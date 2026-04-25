@@ -1,4 +1,4 @@
-FROM docker.io/cloudflare/sandbox:0.8.10
+FROM docker.io/cloudflare/sandbox:0.9.0
 
 # Install shell/tooling packages, then Node.js for Claude Code and Codex CLI.
 RUN apt-get update \
