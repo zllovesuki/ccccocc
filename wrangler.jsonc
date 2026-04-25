@@ -15,6 +15,10 @@
 			"pattern": "code.devbin.tools",
 			"custom_domain": true,
 		},
+		{
+			"pattern": "code.limic.dev",
+			"custom_domain": true,
+		},
 	],
 	"containers": [
 		{
